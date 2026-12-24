@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from sateais_qgis.core.api import errors
 from sateais_qgis.core.api.client import Client
 from sateais_qgis.core.api.errors import (
     InvalidAnalysisRequestError,
@@ -21,7 +23,8 @@ class FakeApiClient:
     def __init__(self) -> None:
         self.submitted: list[AnalysisRequest] = []
         # Pre-queued jobs returned by get_job, so tests can drive status sequences.
-        self.status_queue: list[Job] = []
+        # An exception in the queue is raised instead.
+        self.status_queue: list[Job | Exception] = []
         self.result_payload: dict[str, Any] = {"type": "FeatureCollection", "features": []}
         self.closed = False
 
@@ -32,7 +35,10 @@ class FakeApiClient:
     def get_job(self, job_id: str) -> Job:
         if not self.status_queue:
             return Job(job_id=job_id, status=JobStatus.COMPLETED)
-        return self.status_queue.pop(0)
+        answer = self.status_queue.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
     def get_job_result(self, job_id: str) -> dict[str, Any]:
         return self.result_payload
@@ -196,6 +202,78 @@ class TestJobsWait:
 
         with pytest.raises(JobTimeoutError):
             c.jobs.wait("x", poll_interval=0.001, timeout=50.0)
+
+
+class TestJobsWaitPace:
+    """How long ``wait`` pauses, measured on a clock that only its own sleeps move."""
+
+    @pytest.fixture
+    def sleeps(self, monkeypatch):
+        import sateais_qgis.core.api.client as client_mod
+
+        slept: list[float] = []
+        fake_time = SimpleNamespace(monotonic=lambda: sum(slept), sleep=slept.append)
+        monkeypatch.setattr(client_mod, "time", fake_time)
+        return slept
+
+    @staticmethod
+    def _maintenance(retry_after):
+        return errors.MaintenanceError(503, "MAINTENANCE", "x", retry_after)
+
+    def test_checks_every_30_seconds_by_default(self, client, sleeps):
+        c, fake = client
+        fake.status_queue.append(Job(job_id="x", status=JobStatus.PENDING))
+        c.jobs.wait("x")
+        assert sleeps == [30.0]
+
+    def test_a_given_interval_wins(self, client, sleeps):
+        c, fake = client
+        fake.status_queue.append(Job(job_id="x", status=JobStatus.PENDING))
+        c.jobs.wait("x", poll_interval=5)
+        assert sleeps == [5]
+
+    @pytest.mark.parametrize(
+        ("retry_after", "expected"), [(300, 300), (10, 30.0), (0, 30.0), (None, 30.0)]
+    )
+    def test_maintenance_waits_the_longer_of_the_two(self, client, sleeps, retry_after, expected):
+        c, fake = client
+        fake.status_queue.append(self._maintenance(retry_after))
+        assert c.jobs.wait("x")["type"] == "FeatureCollection"
+        assert sleeps == [expected]
+
+    def test_maintenance_never_fails_the_wait(self, client, sleeps):
+        c, fake = client
+        fake.status_queue.extend([self._maintenance(300)] * 20)
+        assert c.jobs.wait("x")["type"] == "FeatureCollection"
+        assert len(sleeps) == 20
+
+    def test_maintenance_while_fetching_the_result_is_waited_out(self, client, sleeps, monkeypatch):
+        c, fake = client
+        answers = [self._maintenance(60), {"type": "FeatureCollection"}]
+
+        def result(job_id):
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        monkeypatch.setattr(fake, "get_job_result", result)
+        assert c.jobs.wait("x") == {"type": "FeatureCollection"}
+        assert sleeps == [60]
+
+    def test_the_timeout_still_holds_during_maintenance(self, client, sleeps):
+        c, fake = client
+        fake.status_queue.extend([self._maintenance(3600)] * 5)
+        with pytest.raises(JobTimeoutError):
+            c.jobs.wait("x", timeout=100)
+        assert sum(sleeps) <= 100 + 30
+
+    def test_any_other_server_error_still_stops_the_wait(self, client, sleeps):
+        c, fake = client
+        fake.status_queue.append(errors.ServerError(503, None, "down"))
+        with pytest.raises(errors.ServerError):
+            c.jobs.wait("x")
+        assert sleeps == []
 
 
 class TestClientMe:

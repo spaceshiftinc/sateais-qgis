@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 pyqgis_available = True
@@ -15,6 +17,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 if pyqgis_available:
+    from sateais_qgis.core.api import errors
     from sateais_qgis.core.api.errors import AuthenticationError, NotFoundError
     from sateais_qgis.core.api.types import Job, JobStatus
     from sateais_qgis.core.client_factory import AuthNotConfiguredError
@@ -278,3 +281,126 @@ class TestPollJobsTask:
         assert task.run() is True
         assert abandoned == [("a", poll_job_task.ABANDON_GONE)]
         assert completed == ["b"]
+
+
+class ScriptedJobs:
+    """One list of answers for every status call; an exception is raised."""
+
+    def __init__(self, answers) -> None:
+        self.answers = list(answers)
+        self.calls: list[tuple[float, str]] = []
+        self.now = lambda: 0.0
+
+    def status(self, job_id: str) -> Job:
+        self.calls.append((round(self.now()), job_id))
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return Job(job_id=job_id, status=answer)
+
+
+class TestMaintenance:
+    """A planned stop (503 MAINTENANCE) is waited out, never counted against the job."""
+
+    @pytest.fixture
+    def clock(self, monkeypatch):
+        """A clock that only the task's own sleeps move; ``on_sleep`` runs on each one."""
+        clock = SimpleNamespace(now=0.0, on_sleep=lambda: None)
+
+        def sleep(seconds):
+            clock.now += max(seconds, 0.001)
+            clock.on_sleep()
+
+        monkeypatch.setattr(
+            poll_job_task, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep)
+        )
+        return clock
+
+    @pytest.fixture
+    def start(self, monkeypatch, clock):
+        """Build a task over scripted answers, recording what it reports."""
+
+        def build(answers, job_ids=("a",)):
+            jobs = ScriptedJobs(answers)
+            jobs.now = lambda: clock.now
+            client = FakeClient(jobs)
+            _install_build_client(monkeypatch, client)
+            task = PollJobsTask(list(job_ids))
+            seen = SimpleNamespace(jobs=jobs, completed=[], abandoned=[], maintenance=[])
+            task.job_completed.connect(seen.completed.append)
+            task.job_poll_abandoned.connect(lambda jid, why: seen.abandoned.append((jid, why)))
+            task.maintenance.connect(seen.maintenance.append)
+            return task, seen
+
+        return build
+
+    @staticmethod
+    def _maintenance(retry_after=None):
+        return errors.MaintenanceError(503, "MAINTENANCE", "x", retry_after)
+
+    @pytest.mark.parametrize(
+        ("retry_after", "next_check"), [(300, 300), (10, 30), (0, 30), (None, 30)]
+    )
+    def test_the_next_check_is_the_later_of_retry_after_and_the_interval(
+        self, start, retry_after, next_check
+    ):
+        task, seen = start([self._maintenance(retry_after), JobStatus.COMPLETED])
+        assert task.run() is True
+        assert seen.jobs.calls == [(0, "a"), (next_check, "a")]
+        assert seen.completed == ["a"]
+
+    def test_does_not_use_up_the_error_budget(self, start):
+        rounds = poll_job_task.MAX_CONSECUTIVE_POLL_ERRORS * 4
+        task, seen = start([self._maintenance()] * rounds + [JobStatus.COMPLETED])
+        assert task.run() is True
+        assert seen.abandoned == []
+        assert seen.completed == ["a"]
+
+    def test_other_server_errors_still_use_it_up(self, start):
+        down = [
+            errors.ServerError(503, None, "down")
+            for _ in range(poll_job_task.MAX_CONSECUTIVE_POLL_ERRORS)
+        ]
+        task, seen = start([*down[:-1], self._maintenance(), down[-1]])
+        assert task.run() is True
+        assert seen.abandoned == [("a", poll_job_task.ABANDON_ERRORS)]
+
+    def test_is_reported_once_per_stop(self, start):
+        task, seen = start(
+            [
+                self._maintenance(300),
+                self._maintenance(300),
+                JobStatus.PROCESSING,
+                self._maintenance(None),
+                JobStatus.COMPLETED,
+            ]
+        )
+        assert task.run() is True
+        assert seen.maintenance == [300, None]
+
+    def test_cancel_takes_effect_during_the_long_wait(self, start, clock):
+        task, seen = start([self._maintenance(3600)])
+        clock.on_sleep = lambda: clock.now >= 40 and task.cancel()
+        assert task.run() is True
+        assert clock.now < 42
+        assert task.has_pending() is True
+
+    def test_a_job_added_during_the_long_wait_is_not_held_back(self, start, clock):
+        # A submission that went through means the API is back, whatever it said earlier
+        task, seen = start([self._maintenance(3600), JobStatus.COMPLETED, JobStatus.COMPLETED])
+
+        def add_once():
+            if clock.now >= 100:
+                clock.on_sleep = lambda: None
+                task.add_job("b")
+
+        clock.on_sleep = add_once
+        assert task.run() is True
+        assert sorted(seen.completed) == ["a", "b"]
+        assert clock.now < 135
+
+    def test_an_absurd_retry_after_still_ends_at_the_tracking_limit(self, start, clock):
+        task, seen = start([self._maintenance(999_999_999)])
+        assert task.run() is True
+        assert seen.abandoned == [("a", poll_job_task.ABANDON_EXPIRED)]
+        assert clock.now <= poll_job_task.MAX_TRACKING_SECONDS + 1

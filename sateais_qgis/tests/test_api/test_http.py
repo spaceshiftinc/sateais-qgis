@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
+from sateais_qgis.core.api import errors
 from sateais_qgis.core.api.errors import (
     APIError,
     AuthenticationError,
@@ -69,13 +70,13 @@ def _mock_response(body_dict, status: int = 200):
     return _Response(json.dumps(body_dict).encode("utf-8"), status=status)
 
 
-def _http_error(status: int, body_dict, reason: str = "error"):
+def _http_error(status: int, body_dict, reason: str = "error", headers=None):
     """urllib.error.HTTPError mock"""
     err = urllib.error.HTTPError(
         url="https://api.spcsft.com/x",
         code=status,
         msg=reason,
-        hdrs={},  # type: ignore[arg-type]
+        hdrs=headers or {},  # type: ignore[arg-type]
         fp=io.BytesIO(json.dumps(body_dict).encode("utf-8")),
     )
     return err
@@ -315,6 +316,60 @@ class TestUrllibApiClientErrorMapping:
         with pytest.raises(NotFoundError) as exc:
             client.get_job("x")
         assert exc.value.code == "JOB_NOT_FOUND"
+
+
+class TestMaintenance:
+    """503 ``MAINTENANCE`` is a planned stop; every other 5xx stays a server error."""
+
+    BODY = {"error": {"code": "MAINTENANCE", "message": "server text"}}
+
+    def _raised(self, status, body, headers=None):
+        with patch(
+            "sateais_qgis.core.api.http._AUTH_STRIPPING_OPENER.open",
+            side_effect=_http_error(status, body, headers=headers),
+        ) as mock_open:
+            with pytest.raises(ServerError) as exc:
+                UrllibApiClient(api_key="sk_test").submit_analysis(
+                    AnalysisRequest(analysis_type=AnalysisType.SHIP, scene_id="S1A_x")
+                )
+        assert mock_open.call_count == 1, "a submission must never be sent again on its own"
+        return exc.value
+
+    def test_is_told_apart_and_still_a_server_error(self):
+        e = self._raised(503, self.BODY, {"Retry-After": "300"})
+        assert type(e) is errors.MaintenanceError
+        assert (e.status_code, e.code, e.message) == (503, "MAINTENANCE", "server text")
+        assert e.retry_after == 300
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            None,
+            "",
+            "soon",
+            "-5",
+            "1.5",
+            "٣٠",
+            pytest.param("9" * 5000, id="too long for int()"),
+            "Wed, 21 Oct 2026 07:28:00 GMT",
+        ],
+    )
+    def test_an_unreadable_retry_after_is_empty(self, header):
+        e = self._raised(503, self.BODY, None if header is None else {"Retry-After": header})
+        assert type(e) is errors.MaintenanceError
+        assert e.retry_after is None
+
+    @pytest.mark.parametrize(
+        ("status", "body"),
+        [
+            (503, {"error": {"code": "SERVICE_UNAVAILABLE", "message": "x"}}),
+            (503, {}),
+            (500, BODY),
+            (502, BODY),
+        ],
+    )
+    def test_any_other_5xx_is_not_maintenance(self, status, body):
+        assert type(self._raised(status, body, {"Retry-After": "300"})) is ServerError
 
 
 class TestListJobs:
