@@ -15,6 +15,7 @@ from qgis.core import Qgis, QgsMessageLog
 from qgis.PyQt.QtCore import QThread, pyqtSignal
 
 from ..core import wording
+from .maintenance import is_maintenance, maintenance_code
 from .submit_task import (
     ERROR_AUTH_FAILED,
     ERROR_AUTH_NOT_CONFIGURED,
@@ -38,10 +39,10 @@ INPUT_REJECTED_CODES = frozenset({ERROR_INVALID_INPUT, ERROR_VALIDATION_FAILED})
 def rejects_inputs(payload: object) -> bool:
     """失敗した見積もりが「この入力のままでは投入しても断られる」を意味するか。
 
-    残高・認証・権限・通信・サーバ障害は入力を変えなくても変わりうるので数えない。
+    残高・認証・権限・通信・サーバ障害・計画停止は入力を変えなくても変わりうるので数えない。
     コードでない文字列は ValidationError を言い換えた文（今は面積上限）なので数える。
     """
-    if not isinstance(payload, str):
+    if not isinstance(payload, str) or is_maintenance(payload):
         return False
     return payload in INPUT_REJECTED_CODES or payload not in ERROR_CODES
 
@@ -52,9 +53,10 @@ class PreviewWorker(QThread):
     Emits:
         finished_signal(success: bool, payload: object):
             On success ``payload`` is a ``Preview``.
-            On failure ``payload`` is one of the ``ERROR_*`` codes (str), or a
-            ready-to-show sentence from ``core.wording`` when the server gave a
-            specific, user-safe reason (today: the per-endpoint area limit).
+            On failure ``payload`` is one of the ``ERROR_*`` codes (str), a
+            ``maintenance_code``, or a ready-to-show sentence from
+            ``core.wording`` when the server gave a specific, user-safe reason
+            (today: the per-endpoint area limit).
     """
 
     finished_signal = pyqtSignal(bool, object)
@@ -74,6 +76,7 @@ class PreviewWorker(QThread):
             APIError,
             AuthenticationError,
             InvalidAnalysisRequestError,
+            MaintenanceError,
             NotFoundError,
             PayloadTooLargeError,
             PermissionDeniedError,
@@ -119,6 +122,9 @@ class PreviewWorker(QThread):
         except RateLimitError as e:
             self._log_api_error("preview rate limited", e)
             self.finished_signal.emit(False, ERROR_RATE_LIMITED)
+        except MaintenanceError as e:
+            self._log_api_error("preview: maintenance", e)
+            self.finished_signal.emit(False, maintenance_code(e.retry_after))
         except ServerError as e:
             self._log_api_error("preview server error", e)
             self.finished_signal.emit(False, ERROR_SERVER_ERROR)

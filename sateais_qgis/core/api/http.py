@@ -6,6 +6,7 @@ import configparser
 import contextlib
 import json
 import math
+import re
 import socket
 import urllib.error
 import urllib.parse
@@ -18,6 +19,7 @@ from .errors import (
     AuthenticationError,
     ConflictError,
     InsufficientCreditsError,
+    MaintenanceError,
     NotFoundError,
     PayloadTooLargeError,
     PermissionDeniedError,
@@ -285,8 +287,18 @@ def _raise_api_error(http_error: urllib.error.HTTPError) -> NoReturn:
                 code = body.get("error_code")
                 message = body.get("error_message") or body.get("message") or message
 
+    if status == 503 and code == "MAINTENANCE":
+        raise MaintenanceError(status, code, message, _retry_after_seconds(http_error))
     cls = _STATUS_TO_ERROR.get(status, APIError)
     raise cls(status, code, message)
+
+
+def _retry_after_seconds(http_error: urllib.error.HTTPError) -> int | None:
+    """``Retry-After`` as whole seconds. The API never sends the HTTP-date form."""
+    raw = http_error.headers.get("Retry-After") if http_error.headers else None
+    # ASCII digits only, and few enough for a sane wait: int() alone would also
+    # take "-5" and other scripts' digits, and raises on thousands of digits.
+    return int(raw) if raw and re.fullmatch(r"[0-9]{1,9}", raw.strip()) else None
 
 
 def _job_from_dict(data: Any) -> Job:

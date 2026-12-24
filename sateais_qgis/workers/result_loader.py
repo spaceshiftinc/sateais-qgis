@@ -8,7 +8,7 @@ background thread so the UI stays responsive and progress indicators can tick.
 Emits ``finished_signal(ok, geojson_or_none, error_code)``:
     - ``ok=True``: ``geojson`` is a dict, ``error_code`` is an empty string.
     - ``ok=False``: ``geojson`` is ``None``, ``error_code`` is one of the
-      ``ERROR_*`` constants defined below.
+      ``ERROR_*`` constants defined below, or a ``maintenance_code``.
 
 The GeoJSON is emitted as ``object`` so Qt signal marshalling keeps the dict
 intact across the thread boundary.
@@ -22,6 +22,8 @@ from typing import Any
 
 from qgis.core import Qgis, QgsMessageLog
 from qgis.PyQt.QtCore import QThread, pyqtSignal
+
+from .maintenance import maintenance_code
 
 LOG_TAG = "SateAIs"
 
@@ -73,6 +75,7 @@ class ResultLoaderWorker(QThread):
             APIError,
             AuthenticationError,
             ConflictError,
+            MaintenanceError,
             NotFoundError,
             PermissionDeniedError,
             ServerError,
@@ -115,6 +118,9 @@ class ResultLoaderWorker(QThread):
             else:
                 self._log_api_error("not found", e)
                 self.finished_signal.emit(False, None, ERROR_NOT_FOUND)
+        except MaintenanceError as e:
+            self._log_api_error("maintenance", e)
+            self.finished_signal.emit(False, None, maintenance_code(e.retry_after))
         except ServerError as e:
             self._log_api_error("server error", e)
             self.finished_signal.emit(False, None, ERROR_SERVER_ERROR)

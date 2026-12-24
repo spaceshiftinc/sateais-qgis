@@ -7,7 +7,8 @@ merged into the local tracker.
 Emits ``finished_signal(ok, jobs_or_none, error_code)``:
     - ``ok=True``: ``jobs`` is a list of ``Job`` snapshots (newest first).
     - ``ok=False``: ``jobs`` is ``None``, ``error_code`` is one of the
-      ``ERROR_*`` constants below (shared vocabulary with the other workers).
+      ``ERROR_*`` constants below (shared vocabulary with the other workers),
+      or a ``maintenance_code``.
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ from typing import Any
 
 from qgis.core import Qgis, QgsMessageLog
 from qgis.PyQt.QtCore import QThread, pyqtSignal
+
+from .maintenance import maintenance_code
 
 LOG_TAG = "SateAIs"
 
@@ -34,7 +37,7 @@ class SyncJobsWorker(QThread):
     finished_signal = pyqtSignal(bool, object, str)
 
     def run(self) -> None:
-        from ..core.api.errors import APIError, AuthenticationError
+        from ..core.api.errors import APIError, AuthenticationError, MaintenanceError
         from ..core.client_factory import AuthNotConfiguredError, build_client
 
         try:
@@ -51,6 +54,9 @@ class SyncJobsWorker(QThread):
         except AuthenticationError as e:
             self._log_api_error("authentication failed", e)
             self.finished_signal.emit(False, None, ERROR_AUTH_FAILED)
+        except MaintenanceError as e:
+            self._log_api_error("maintenance", e)
+            self.finished_signal.emit(False, None, maintenance_code(e.retry_after))
         except APIError as e:
             self._log_api_error("job list failed", e)
             self.finished_signal.emit(False, None, ERROR_SERVER_ERROR)

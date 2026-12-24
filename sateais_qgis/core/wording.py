@@ -178,6 +178,23 @@ def failure_label(code: str | None, message: str | None) -> str:
     return "This run did not finish. Nothing was charged."
 
 
+def maintenance_label(retry_after: int | None) -> str:
+    """The API is stopped for planned maintenance, and roughly when to come back.
+
+    Minutes round up: a time that comes too early sends people back too soon.
+    ``None`` means the server gave no usable estimate.
+    """
+    if retry_after is None:
+        return "SateAIs is under maintenance. Please try again later."
+    hours, minutes = divmod(max(1, math.ceil(retry_after / 60)), 60)
+    parts = [
+        f"{value} {unit}{'' if value == 1 else 's'}"
+        for value, unit in ((hours, "hour"), (minutes, "minute"))
+        if value
+    ]
+    return f"SateAIs is under maintenance. Please try again in about {' '.join(parts)}."
+
+
 def area_km2_label(km2: float) -> str:
     """Area in km². Mirrors format.ts ``areaKm2Label``."""
     digits = 0 if km2 >= 100 else 2
@@ -257,6 +274,7 @@ __all__ = [
     "job_meta_fields",
     "area_limit_reason",
     "failure_label",
+    "maintenance_label",
     "warning_messages",
     "scenes_unavailable",
     "SCENES_UNAVAILABLE_CODES",

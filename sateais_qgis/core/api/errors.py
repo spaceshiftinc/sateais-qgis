@@ -74,7 +74,21 @@ class RateLimitError(APIError):
 
 
 class ServerError(APIError):
-    """Generic 5xx error from the server (500 / 502 / 504)."""
+    """Generic 5xx error from the server (500 / 502 / 503 / 504)."""
+
+
+class MaintenanceError(ServerError):
+    """The API is stopped for planned maintenance (HTTP 503 with code ``MAINTENANCE``).
+
+    ``retry_after`` is the server's ``Retry-After`` in seconds, or None when it
+    was absent or unreadable.
+    """
+
+    def __init__(
+        self, status_code: int, code: str | None, message: str, retry_after: int | None = None
+    ) -> None:
+        super().__init__(status_code, code, message)
+        self.retry_after = retry_after
 
 
 class JobFailedError(SateAIsError):
@@ -114,6 +128,7 @@ __all__ = [
     "PayloadTooLargeError",
     "RateLimitError",
     "ServerError",
+    "MaintenanceError",
     "JobFailedError",
     "JobTimeoutError",
     "CredentialsNotFoundError",

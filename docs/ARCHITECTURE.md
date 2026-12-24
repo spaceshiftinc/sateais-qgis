@@ -86,6 +86,11 @@ user notified, Refresh re-arms tracking) after `MAX_CONSECUTIVE_POLL_ERRORS`
 failed polls in a row or `MAX_TRACKING_SECONDS` (24 h) of tracking. Successful
 polls reset the error budget.
 
+Planned maintenance (`503` with code `MAINTENANCE`, raised as `MaintenanceError`)
+does not touch that budget. The next round waits for the longer of the interval
+and the server's `Retry-After`, and the user is told once per stop. Adding a job
+or pressing Refresh ends the longer wait, because the API has just answered.
+
 ### One-shot worker lifecycle (`workers/lifecycle.py`)
 
 Destroying a running `QThread` aborts the whole QGIS process, so every

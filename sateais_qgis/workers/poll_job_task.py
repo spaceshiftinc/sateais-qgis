@@ -44,6 +44,10 @@ class PollJobsTask(QgsTask):
             "unknown" and offer Refresh to resume tracking.
         auth_missing():
             When polling cannot start because no API key is configured.
+        maintenance(retry_after):
+            When the API answers that it is stopped for planned maintenance,
+            once per stop. ``retry_after`` is in seconds, or None when unknown.
+            Tracking goes on; nothing is given up because of it.
     """
 
     status_changed = pyqtSignal(str, str)
@@ -51,10 +55,11 @@ class PollJobsTask(QgsTask):
     job_failed = pyqtSignal(str, str, str)
     job_poll_abandoned = pyqtSignal(str, str)
     auth_missing = pyqtSignal()
+    maintenance = pyqtSignal(object)
 
     def __init__(self, job_ids: list[str]) -> None:
         super().__init__("SateAIs: tracking jobs", QgsTask.Flag.CanCancel)
-        # _pending / _last_status / _errors / _first_seen are mutated from the
+        # _pending / _last_status / _errors / _first_seen / _added are mutated from the
         # task thread (run()) and the UI thread (add_job()). Reads/writes of
         # list / dict are atomic in CPython, which is sufficient for the simple
         # operations used here.
@@ -63,6 +68,9 @@ class PollJobsTask(QgsTask):
         self._errors: dict[str, int] = {}
         now = time.monotonic()
         self._first_seen: dict[str, float] = {job_id: now for job_id in self._pending}
+        self._in_maintenance = False
+        # Set by add_job(), cleared at the start of each round.
+        self._added = False
 
     def add_job(self, job_id: str) -> None:
         """Append a freshly submitted job to the polling set (UI-thread safe enough)."""
@@ -72,6 +80,9 @@ class PollJobsTask(QgsTask):
         }:
             self._first_seen.setdefault(job_id, time.monotonic())
             self._pending.append(job_id)
+        # Submit and Refresh only get here after the API answered them, so a
+        # maintenance wait in progress is out of date.
+        self._added = True
 
     def has_pending(self) -> bool:
         return bool(self._pending)
@@ -79,7 +90,7 @@ class PollJobsTask(QgsTask):
     # --- QgsTask hooks -------------------------------------------------------
 
     def run(self) -> bool:
-        from ..core.api.errors import APIError, NotFoundError
+        from ..core.api.errors import APIError, MaintenanceError, NotFoundError
         from ..core.client_factory import AuthNotConfiguredError, build_client
 
         try:
@@ -91,6 +102,8 @@ class PollJobsTask(QgsTask):
 
         try:
             while self._pending and not self.isCanceled():
+                self._added = False
+                retry_after = 0
                 # Snapshot to allow add_job() to mutate during iteration.
                 for job_id in list(self._pending):
                     if self.isCanceled():
@@ -112,6 +125,15 @@ class PollJobsTask(QgsTask):
                         self._drop(job_id)
                         self.job_poll_abandoned.emit(job_id, ABANDON_GONE)
                         continue
+                    except MaintenanceError as e:
+                        # 計画停止はジョブの失敗ではない。続けて失敗した数に入れず、
+                        # サーバが言う再開の目安まで待って聞き直す
+                        self._log_api_error(f"poll {job_id}", e)
+                        retry_after = max(retry_after, e.retry_after or 0)
+                        if not self._in_maintenance:
+                            self._in_maintenance = True
+                            self.maintenance.emit(e.retry_after)
+                        continue
                     except APIError as e:
                         self._log_api_error(f"poll {job_id}", e)
                         self._register_error(job_id)
@@ -126,6 +148,7 @@ class PollJobsTask(QgsTask):
 
                     # A successful poll resets the consecutive-error budget.
                     self._errors.pop(job_id, None)
+                    self._in_maintenance = False
 
                     status_value = job.status.value
                     previous = self._last_status.get(job_id)
@@ -146,7 +169,7 @@ class PollJobsTask(QgsTask):
 
                 if not self._pending:
                     break
-                self._sleep(POLL_INTERVAL_SECONDS)
+                self._sleep_until_next_round(retry_after)
 
             return True
         finally:
@@ -182,13 +205,21 @@ class PollJobsTask(QgsTask):
         self._errors.pop(job_id, None)
         self._first_seen.pop(job_id, None)
 
-    def _sleep(self, seconds: float) -> None:
-        """Sleep in small chunks so cancellation is responsive."""
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            if self.isCanceled():
+    def _sleep_until_next_round(self, retry_after: int) -> None:
+        """Sleep for the longer of the interval and ``retry_after``.
+
+        In small chunks, so cancellation is responsive. A job added meanwhile
+        brings the wait back to the ordinary interval, and whatever the server
+        asks for, the wait ends just past the tracking limit.
+        """
+        start = time.monotonic()
+        retry_after = min(retry_after, MAX_TRACKING_SECONDS + 1)
+        while not self.isCanceled():
+            extra = 0 if self._added else retry_after
+            remaining = start + max(POLL_INTERVAL_SECONDS, extra) - time.monotonic()
+            if remaining <= 0:
                 return
-            time.sleep(min(0.5, deadline - time.monotonic()))
+            time.sleep(min(0.5, remaining))
 
     @staticmethod
     def _log(message: str, level: int = Qgis.MessageLevel.Info) -> None:
