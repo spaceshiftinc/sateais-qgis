@@ -268,13 +268,35 @@ class TestJobsWaitPace:
             return answer
 
         monkeypatch.setattr(fake, "get_job_result", result)
-        assert c.jobs.wait("x") == {"type": "FeatureCollection"}
+        polled = []
+        got = c.jobs.wait("x", on_poll=lambda job: polled.append(job.status))
+        assert got == {"type": "FeatureCollection"}
         assert sleeps == [60]
+        assert polled == [JobStatus.COMPLETED]  # the end of the job is reported once
+
+    def test_an_error_raised_by_the_callback_is_not_swallowed(self, client, sleeps):
+        c, _ = client
+        refusals = [self._maintenance(60)]
+
+        def submit_another(job):
+            if refusals:
+                raise refusals.pop()
+
+        with pytest.raises(errors.MaintenanceError):
+            c.jobs.wait("x", on_poll=submit_another)
+        assert sleeps == []
+
+    @pytest.mark.parametrize("retry_after", [None, 0])
+    def test_maintenance_is_never_hammered(self, client, sleeps, retry_after):
+        c, fake = client
+        fake.status_queue.append(self._maintenance(retry_after))
+        c.jobs.wait("x", poll_interval=0)
+        assert sleeps == [1.0]
 
     def test_the_timeout_still_holds_during_maintenance(self, client, sleeps):
         c, fake = client
         fake.status_queue.extend([self._maintenance(3600)] * 5)
-        with pytest.raises(JobTimeoutError):
+        with pytest.raises(JobTimeoutError, match="the API is under maintenance"):
             c.jobs.wait("x", timeout=100)
         assert sleeps == [100]
 

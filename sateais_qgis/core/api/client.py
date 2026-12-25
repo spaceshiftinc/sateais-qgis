@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Callable
+from typing import Any, Callable, TypeVar
 
 from .errors import (
     InvalidAnalysisRequestError,
@@ -15,6 +15,7 @@ from .http import DEFAULT_API_BASE_URL, ApiClient, UrllibApiClient
 from .types import AnalysisRequest, AnalysisType, Job, Preview
 
 PollCallback = Callable[[Job], None]
+T = TypeVar("T")
 
 
 class Client:
@@ -247,32 +248,36 @@ class Jobs:
             JobTimeoutError: If the job does not complete within `timeout`.
         """
         start = time.monotonic()
-        last_status = "unknown"
-        while True:
-            pause = poll_interval
-            try:
-                job = self._api.get_job(job_id)
-                last_status = job.status.value
-                if on_poll is not None:
-                    on_poll(job)
 
-                if job.is_completed:
-                    return self._api.get_job_result(job_id)
-                if job.is_failed:
-                    raise JobFailedError(job)
-            except MaintenanceError as e:
-                pause = max(pause, e.pause)
-
+        def pause(seconds: float, reason: str) -> None:
             if timeout is not None:
                 remaining = timeout - (time.monotonic() - start)
                 if remaining <= 0:
                     raise JobTimeoutError(
-                        f"Job {job_id} did not complete within {timeout}s "
-                        f"(last status={last_status})"
+                        f"Job {job_id} did not complete within {timeout}s ({reason})"
                     )
-                pause = min(pause, remaining)
+                seconds = min(seconds, remaining)
+            time.sleep(seconds)
 
-            time.sleep(pause)
+        def through_maintenance(fetch: Callable[[], T]) -> T:
+            while True:
+                try:
+                    return fetch()
+                except MaintenanceError as e:
+                    # At least a second, so an interval of 0 does not hammer the API
+                    pause(max(poll_interval, 1.0, e.pause), "the API is under maintenance")
+
+        while True:
+            job = through_maintenance(lambda: self._api.get_job(job_id))
+            if on_poll is not None:
+                on_poll(job)
+
+            if job.is_completed:
+                return through_maintenance(lambda: self._api.get_job_result(job_id))
+            if job.is_failed:
+                raise JobFailedError(job)
+
+            pause(poll_interval, f"last status={job.status.value}")
 
 
 __all__ = ["Client", "Analyze", "Jobs"]
