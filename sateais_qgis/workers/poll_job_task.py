@@ -17,7 +17,8 @@ POLL_INTERVAL_SECONDS = 30
 # keeps reporting as non-terminal, or one whose status request keeps failing,
 # would otherwise keep this thread alive until QGIS exits).
 MAX_CONSECUTIVE_POLL_ERRORS = 5
-MAX_TRACKING_SECONDS = 24 * 60 * 60  # give up after 24h; Refresh re-arms it
+# Counted per job from when it was first tracked; Refresh re-arms it.
+MAX_TRACKING_SECONDS = 24 * 60 * 60
 
 # Reasons carried by ``job_poll_abandoned``.
 ABANDON_ERRORS = "errors"
@@ -47,7 +48,8 @@ class PollJobsTask(QgsTask):
         maintenance(retry_after):
             When the API answers that it is stopped for planned maintenance,
             once per stop. ``retry_after`` is in seconds, or None when unknown.
-            Tracking goes on; nothing is given up because of it.
+            Tracking goes on; nothing is given up because of it. The stop counts
+            as over once a whole round of checks was answered.
     """
 
     status_changed = pyqtSignal(str, str)
@@ -103,18 +105,15 @@ class PollJobsTask(QgsTask):
         try:
             while self._pending and not self.isCanceled():
                 self._added = False
-                retry_after = 0
+                pause = 0
+                stop: MaintenanceError | None = None
+                all_answered = True
+                # These get one last check in this round before they are given up.
+                due = [job_id for job_id in list(self._pending) if self._time_left(job_id) <= 0]
                 # Snapshot to allow add_job() to mutate during iteration.
                 for job_id in list(self._pending):
                     if self.isCanceled():
                         break
-
-                    started = self._first_seen.setdefault(job_id, time.monotonic())
-                    if time.monotonic() - started > MAX_TRACKING_SECONDS:
-                        self._drop(job_id)
-                        self._log(f"gave up tracking {job_id} after 24h", Qgis.MessageLevel.Warning)
-                        self.job_poll_abandoned.emit(job_id, ABANDON_EXPIRED)
-                        continue
 
                     try:
                         job = client.jobs.status(job_id)
@@ -127,15 +126,14 @@ class PollJobsTask(QgsTask):
                         continue
                     except MaintenanceError as e:
                         # 計画停止はジョブの失敗ではない。続けて失敗した数に入れず、
-                        # サーバが言う再開の目安まで待って聞き直す
+                        # サーバが言う再開の目安（長くても 1 時間）まで待って聞き直す
                         self._log_api_error(f"poll {job_id}", e)
-                        retry_after = max(retry_after, e.retry_after or 0)
-                        if not self._in_maintenance:
-                            self._in_maintenance = True
-                            self.maintenance.emit(e.retry_after)
+                        pause = max(pause, e.pause)
+                        stop = stop or e
                         continue
                     except APIError as e:
                         self._log_api_error(f"poll {job_id}", e)
+                        all_answered = False
                         self._register_error(job_id)
                         continue
                     except Exception as e:  # noqa: BLE001
@@ -143,12 +141,12 @@ class PollJobsTask(QgsTask):
                             f"unexpected error polling {job_id}: {e}\n{traceback.format_exc()}",
                             Qgis.MessageLevel.Critical,
                         )
+                        all_answered = False
                         self._register_error(job_id)
                         continue
 
                     # A successful poll resets the consecutive-error budget.
                     self._errors.pop(job_id, None)
-                    self._in_maintenance = False
 
                     status_value = job.status.value
                     previous = self._last_status.get(job_id)
@@ -167,9 +165,22 @@ class PollJobsTask(QgsTask):
                             job.error_message or "",
                         )
 
+                if self.isCanceled():
+                    break
+                for job_id in due:
+                    if job_id in self._pending:
+                        self._drop(job_id)
+                        self._log(f"gave up tracking {job_id} after 24h", Qgis.MessageLevel.Warning)
+                        self.job_poll_abandoned.emit(job_id, ABANDON_EXPIRED)
                 if not self._pending:
                     break
-                self._sleep_until_next_round(retry_after)
+                if stop is not None:
+                    if not self._in_maintenance:
+                        self._in_maintenance = True
+                        self.maintenance.emit(stop.retry_after)
+                elif all_answered:
+                    self._in_maintenance = False
+                self._sleep_until_next_round(pause)
 
             return True
         finally:
@@ -205,18 +216,25 @@ class PollJobsTask(QgsTask):
         self._errors.pop(job_id, None)
         self._first_seen.pop(job_id, None)
 
-    def _sleep_until_next_round(self, retry_after: int) -> None:
-        """Sleep for the longer of the interval and ``retry_after``.
+    def _time_left(self, job_id: str) -> float:
+        """Seconds until the job has been tracked for the maximum time."""
+        started = self._first_seen.setdefault(job_id, time.monotonic())
+        return started + MAX_TRACKING_SECONDS - time.monotonic()
+
+    def _sleep_until_next_round(self, pause: int) -> None:
+        """Sleep for the longer of the interval and ``pause``.
 
         In small chunks, so cancellation is responsive. A job added meanwhile
-        brings the wait back to the ordinary interval, and whatever the server
-        asks for, the wait ends just past the tracking limit.
+        brings the wait back to the ordinary interval, and no job is slept past
+        its tracking limit.
         """
         start = time.monotonic()
-        retry_after = min(retry_after, MAX_TRACKING_SECONDS + 1)
         while not self.isCanceled():
-            extra = 0 if self._added else retry_after
-            remaining = start + max(POLL_INTERVAL_SECONDS, extra) - time.monotonic()
+            extra = 0 if self._added else pause
+            remaining = min(
+                start + max(POLL_INTERVAL_SECONDS, extra) - time.monotonic(),
+                *(self._time_left(job_id) for job_id in list(self._pending)),
+            )
             if remaining <= 0:
                 return
             time.sleep(min(0.5, remaining))

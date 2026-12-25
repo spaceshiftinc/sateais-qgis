@@ -182,9 +182,10 @@ def maintenance_label(retry_after: int | None) -> str:
     """The API is stopped for planned maintenance, and roughly when to come back.
 
     Minutes round up: a time that comes too early sends people back too soon.
-    ``None`` means the server gave no usable estimate.
+    ``None`` means the server gave no usable estimate, and neither is one longer
+    than a day: no planned stop lasts that long.
     """
-    if retry_after is None:
+    if retry_after is None or retry_after > 24 * 60 * 60:
         return "SateAIs is under maintenance. Please try again later."
     hours, minutes = divmod(max(1, math.ceil(retry_after / 60)), 60)
     parts = [

@@ -236,8 +236,10 @@ class Jobs:
         Args:
             job_id: ID of the job to wait for.
             poll_interval: Seconds between status checks. During maintenance the
-                server's ``Retry-After`` is used instead when it is longer.
-            timeout: Maximum seconds to wait. None for no limit.
+                server's ``Retry-After``, up to an hour, is used instead when it
+                is longer.
+            timeout: Maximum seconds to wait. None for no limit. The job is
+                checked once more when the time is up.
             on_poll: Optional callback invoked after each poll with the Job.
 
         Raises:
@@ -247,7 +249,7 @@ class Jobs:
         start = time.monotonic()
         last_status = "unknown"
         while True:
-            retry_after = 0.0
+            pause = poll_interval
             try:
                 job = self._api.get_job(job_id)
                 last_status = job.status.value
@@ -259,19 +261,18 @@ class Jobs:
                 if job.is_failed:
                     raise JobFailedError(job)
             except MaintenanceError as e:
-                retry_after = float(e.retry_after or 0)
+                pause = max(pause, e.pause)
 
             if timeout is not None:
                 remaining = timeout - (time.monotonic() - start)
-                if remaining < 0:
+                if remaining <= 0:
                     raise JobTimeoutError(
                         f"Job {job_id} did not complete within {timeout}s "
                         f"(last status={last_status})"
                     )
-                # A long maintenance must not hold the caller past its own timeout.
-                retry_after = min(retry_after, remaining)
+                pause = min(pause, remaining)
 
-            time.sleep(max(poll_interval, retry_after))
+            time.sleep(pause)
 
 
 __all__ = ["Client", "Analyze", "Jobs"]

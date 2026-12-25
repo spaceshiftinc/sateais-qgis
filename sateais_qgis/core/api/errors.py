@@ -6,6 +6,10 @@ Status-code based classes; the API's specific error code is preserved in
 
 from __future__ import annotations
 
+# However long the server says a planned stop lasts, ask again after this long:
+# it may be back early.
+MAX_MAINTENANCE_PAUSE_SECONDS = 60 * 60
+
 
 class SateAIsError(Exception):
     """Base class for all SateAIs SDK exceptions."""
@@ -89,6 +93,11 @@ class MaintenanceError(ServerError):
     ) -> None:
         super().__init__(status_code, code, message)
         self.retry_after = retry_after
+
+    @property
+    def pause(self) -> int:
+        """Seconds to leave the API alone before asking again; 0 when it gave no time."""
+        return min(self.retry_after or 0, MAX_MAINTENANCE_PAUSE_SECONDS)
 
 
 class JobFailedError(SateAIsError):

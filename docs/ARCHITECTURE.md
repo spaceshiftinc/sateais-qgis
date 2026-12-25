@@ -84,12 +84,16 @@ Two mechanisms, chosen by lifetime:
 `PollJobsTask` never polls forever: a job is abandoned (status → `unknown`,
 user notified, Refresh re-arms tracking) after `MAX_CONSECUTIVE_POLL_ERRORS`
 failed polls in a row or `MAX_TRACKING_SECONDS` (24 h) of tracking. Successful
-polls reset the error budget.
+polls reset the error budget. The 24 hours count per job from when it was first
+tracked, whatever the waits in between, and end with one last check.
 
 Planned maintenance (`503` with code `MAINTENANCE`, raised as `MaintenanceError`)
 does not touch that budget. The next round waits for the longer of the interval
-and the server's `Retry-After`, and the user is told once per stop. Adding a job
-or pressing Refresh ends the longer wait, because the API has just answered.
+and the server's `Retry-After`, but never more than an hour, so an API that is
+back early is noticed. The sentence shown keeps the server's own estimate, or none
+when it is missing, unreadable or longer than a day. The user is told once per
+stop; the stop counts as over once a whole round was answered. Adding a job or
+pressing Refresh ends the longer wait, because the API has just answered.
 
 ### One-shot worker lifecycle (`workers/lifecycle.py`)
 
