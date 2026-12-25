@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Callable
+from typing import Any, Callable, TypeVar
 
-from .errors import InvalidAnalysisRequestError, JobFailedError, JobTimeoutError
+from .errors import (
+    InvalidAnalysisRequestError,
+    JobFailedError,
+    JobTimeoutError,
+    MaintenanceError,
+)
 from .http import DEFAULT_API_BASE_URL, ApiClient, UrllibApiClient
 from .types import AnalysisRequest, AnalysisType, Job, Preview
 
 PollCallback = Callable[[Job], None]
+T = TypeVar("T")
 
 
 class Client:
@@ -219,16 +225,22 @@ class Jobs:
     def wait(
         self,
         job_id: str,
-        poll_interval: float = 10.0,
+        poll_interval: float = 30.0,
         timeout: float | None = None,
         on_poll: PollCallback | None = None,
     ) -> dict[str, Any]:
         """Poll until the job completes and return the GeoJSON result.
 
+        Planned maintenance (``MaintenanceError``) is waited out rather than
+        raised: the job itself is not affected by it.
+
         Args:
             job_id: ID of the job to wait for.
-            poll_interval: Seconds between status checks.
-            timeout: Maximum seconds to wait. None for no limit.
+            poll_interval: Seconds between status checks. During maintenance the
+                server's ``Retry-After``, up to an hour, is used instead when it
+                is longer.
+            timeout: Maximum seconds to wait. None for no limit. The job is
+                checked once more when the time is up.
             on_poll: Optional callback invoked after each poll with the Job.
 
         Raises:
@@ -236,23 +248,36 @@ class Jobs:
             JobTimeoutError: If the job does not complete within `timeout`.
         """
         start = time.monotonic()
+
+        def pause(seconds: float, reason: str) -> None:
+            if timeout is not None:
+                remaining = timeout - (time.monotonic() - start)
+                if remaining <= 0:
+                    raise JobTimeoutError(
+                        f"Job {job_id} did not complete within {timeout}s ({reason})"
+                    )
+                seconds = min(seconds, remaining)
+            time.sleep(seconds)
+
+        def through_maintenance(fetch: Callable[[], T]) -> T:
+            while True:
+                try:
+                    return fetch()
+                except MaintenanceError as e:
+                    # At least a second, so an interval of 0 does not hammer the API
+                    pause(max(poll_interval, 1.0, e.pause), "the API is under maintenance")
+
         while True:
-            job = self._api.get_job(job_id)
+            job = through_maintenance(lambda: self._api.get_job(job_id))
             if on_poll is not None:
                 on_poll(job)
 
             if job.is_completed:
-                return self._api.get_job_result(job_id)
+                return through_maintenance(lambda: self._api.get_job_result(job_id))
             if job.is_failed:
                 raise JobFailedError(job)
 
-            if timeout is not None and time.monotonic() - start > timeout:
-                raise JobTimeoutError(
-                    f"Job {job_id} did not complete within {timeout}s "
-                    f"(last status={job.status.value})"
-                )
-
-            time.sleep(poll_interval)
+            pause(poll_interval, f"last status={job.status.value}")
 
 
 __all__ = ["Client", "Analyze", "Jobs"]

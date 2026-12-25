@@ -27,6 +27,7 @@ from ...core import client_factory, wording
 from ...core.api.types import Preview
 from ...workers import submit_task
 from ...workers.lifecycle import detach_worker
+from ...workers.maintenance import maintenance_message
 from ...workers.preview_task import PreviewWorker, rejects_inputs
 from ...workers.submit_task import SubmitAnalysisWorker
 from ..auth_dialog import SIGNUP_URL
@@ -411,7 +412,7 @@ class AnalysisPanel(QWidget):
         # 表に無い文字列は後者なので、そのまま見せる（生のサーバ文面は届かない）
         if isinstance(payload, str):
             mapped = ERROR_MESSAGES.get(payload)
-            reason = self.tr(mapped) if mapped else payload
+            reason = self.tr(mapped) if mapped else maintenance_message(payload) or payload
         else:
             reason = ""
         rejected = rejects_inputs(payload)
@@ -504,7 +505,9 @@ class AnalysisPanel(QWidget):
             self._drop_preview()
             self.job_submitted.emit(job_id, analysis_type, request)
         else:
-            message = ERROR_MESSAGES.get(payload, ERROR_MESSAGES[submit_task.ERROR_SERVER_ERROR])
+            message = maintenance_message(payload) or ERROR_MESSAGES.get(
+                payload, ERROR_MESSAGES[submit_task.ERROR_SERVER_ERROR]
+            )
             self._show_status(False, self.tr(message))
 
     def _show_status(self, ok: bool, msg: str) -> None:

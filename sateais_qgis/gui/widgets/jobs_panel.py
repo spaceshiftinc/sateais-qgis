@@ -17,8 +17,9 @@ from qgis.PyQt.QtWidgets import (
     QWidget,
 )
 
-from ...core import job_summary, job_tracker, layer_loader, result_stats
+from ...core import job_summary, job_tracker, layer_loader, result_stats, wording
 from ...workers.lifecycle import detach_worker
+from ...workers.maintenance import maintenance_message
 from ...workers.poll_job_task import ABANDON_EXPIRED, ABANDON_GONE, PollJobsTask
 from ...workers.result_loader import (
     ERROR_AUTH_FAILED,
@@ -114,6 +115,7 @@ class JobsPanel(QWidget):
                 poll_task.job_failed,
                 poll_task.job_poll_abandoned,
                 poll_task.auth_missing,
+                poll_task.maintenance,
                 # The completion signals too: their slots hold a reference to
                 # this panel, and cancelling is exactly what makes them fire.
                 poll_task.taskCompleted,
@@ -288,6 +290,7 @@ class JobsPanel(QWidget):
         task.job_failed.connect(self._on_job_failed)
         task.job_poll_abandoned.connect(self._on_poll_abandoned)
         task.auth_missing.connect(self._on_poll_auth_missing)
+        task.maintenance.connect(self._on_poll_maintenance)
         # Bind the task into the slot so a late completion of an *old* task can
         # never clear (or disconnect) a newer task that replaced it.
         task.taskCompleted.connect(lambda t=task: self._on_task_finished(t))
@@ -341,7 +344,7 @@ class JobsPanel(QWidget):
         self.refresh_button.setEnabled(True)
 
         if not ok or not isinstance(jobs, list):
-            message = _RESULT_ERROR_MESSAGES.get(
+            message = maintenance_message(error_code) or _RESULT_ERROR_MESSAGES.get(
                 error_code, _RESULT_ERROR_MESSAGES[ERROR_SERVER_ERROR]
             )
             self.iface.messageBar().pushMessage(
@@ -434,6 +437,7 @@ class JobsPanel(QWidget):
             task.job_failed,
             task.job_poll_abandoned,
             task.auth_missing,
+            task.maintenance,
         ):
             try:
                 signal.disconnect()
@@ -462,6 +466,15 @@ class JobsPanel(QWidget):
                 "Open Plugins → SateAIs API for QGIS → Settings… to set one."
             ),
             level=Qgis.MessageLevel.Warning,
+            duration=8,
+        )
+
+    def _on_poll_maintenance(self, retry_after: int | None) -> None:
+        self.iface.messageBar().pushMessage(
+            "SateAIs",
+            f"{wording.maintenance_label(retry_after)} "
+            + self.tr("Your jobs are still being tracked."),
+            level=Qgis.MessageLevel.Info,
             duration=8,
         )
 
@@ -619,7 +632,7 @@ class JobsPanel(QWidget):
         self._loaders.pop(job_id, None)
 
         if not ok:
-            message = _RESULT_ERROR_MESSAGES.get(
+            message = maintenance_message(error_code) or _RESULT_ERROR_MESSAGES.get(
                 error_code, _RESULT_ERROR_MESSAGES[ERROR_SERVER_ERROR]
             )
             self.iface.messageBar().pushMessage(

@@ -229,3 +229,27 @@ class TestTookLabelPrecision:
         assert (
             wording.took_label("2026-09-01T04:22:52.74747Z", "2026-09-01T04:23:22.747470Z") == "30s"
         )
+
+
+class TestMaintenanceLabel:
+    """The resume estimate rounds up: a time that comes too early sends people back too soon."""
+
+    @pytest.mark.parametrize(
+        ("retry_after", "expected"),
+        [
+            (None, "SateAIs is under maintenance. Please try again later."),
+            (0, "SateAIs is under maintenance. Please try again in about 1 minute."),
+            (60, "SateAIs is under maintenance. Please try again in about 1 minute."),
+            (61, "SateAIs is under maintenance. Please try again in about 2 minutes."),
+            (300, "SateAIs is under maintenance. Please try again in about 5 minutes."),
+            (3541, "SateAIs is under maintenance. Please try again in about 1 hour."),
+            (5400, "SateAIs is under maintenance. Please try again in about 1 hour 30 minutes."),
+            (7260, "SateAIs is under maintenance. Please try again in about 2 hours 1 minute."),
+            (86400, "SateAIs is under maintenance. Please try again in about 24 hours."),
+            # Longer than any planned stop, so it says nothing about when to come back
+            (86401, "SateAIs is under maintenance. Please try again later."),
+            (999_999_999, "SateAIs is under maintenance. Please try again later."),
+        ],
+    )
+    def test_says_when_to_come_back(self, retry_after, expected):
+        assert wording.maintenance_label(retry_after) == expected

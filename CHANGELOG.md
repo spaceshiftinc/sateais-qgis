@@ -5,7 +5,25 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+### Added
+- **Planned maintenance is named, with when to come back.** Submit, the estimate,
+  Load on Map, Refresh and Test Connection say that SateAIs is under maintenance and
+  roughly how long it lasts, instead of "temporarily unavailable". Submissions are not
+  sent again on their own.
+
+### Changed
+- `Jobs.wait()` checks every 30 seconds by default instead of every 10. An interval
+  passed by the caller is used as before.
+- `Jobs.wait()` waits through planned maintenance instead of raising an error. Set
+  `timeout` to limit the whole wait.
+- `Jobs.wait()` no longer sleeps past `timeout`. When the time is up it checks the job
+  once more before raising `JobTimeoutError`.
+
 ### Fixed
+- **Jobs keep being tracked through planned maintenance.** The checks that failed during
+  it used up the error budget and tracking stopped after a few minutes. They no longer
+  count, and the next check waits for the time the server gives, up to an hour. Tracking
+  still ends 24 hours after it started, with one last check.
 - **Submit is held when the estimate shows the request cannot run.** An area or period
   over the limit, a malformed area, or no usable scene left Submit enabled, and the
   server then turned the request down. Editing the inputs runs a new estimate and

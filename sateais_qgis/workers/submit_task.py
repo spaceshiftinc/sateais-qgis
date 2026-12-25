@@ -9,6 +9,8 @@ from typing import Any
 from qgis.core import Qgis, QgsMessageLog
 from qgis.PyQt.QtCore import QThread, pyqtSignal
 
+from .maintenance import maintenance_code
+
 LOG_TAG = "SateAIs"
 
 # Error codes emitted via finished_signal. The UI layer maps these to messages.
@@ -49,7 +51,8 @@ class SubmitAnalysisWorker(QThread):
     Emits:
         finished_signal(success: bool, payload: str):
             On success ``payload`` is the job id.
-            On failure ``payload`` is one of the ``ERROR_*`` codes above.
+            On failure ``payload`` is one of the ``ERROR_*`` codes above, or a
+            ``maintenance_code``.
     """
 
     finished_signal = pyqtSignal(bool, str)
@@ -71,6 +74,7 @@ class SubmitAnalysisWorker(QThread):
             ConflictError,
             InsufficientCreditsError,
             InvalidAnalysisRequestError,
+            MaintenanceError,
             NotFoundError,
             PayloadTooLargeError,
             PermissionDeniedError,
@@ -123,6 +127,9 @@ class SubmitAnalysisWorker(QThread):
         except RateLimitError as e:
             self._log_api_error("rate limit exceeded", e)
             self.finished_signal.emit(False, ERROR_RATE_LIMITED)
+        except MaintenanceError as e:
+            self._log_api_error("maintenance", e)
+            self.finished_signal.emit(False, maintenance_code(e.retry_after))
         except ServerError as e:
             self._log_api_error("server error", e)
             self.finished_signal.emit(False, ERROR_SERVER_ERROR)

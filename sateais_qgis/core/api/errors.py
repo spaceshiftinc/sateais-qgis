@@ -6,6 +6,10 @@ Status-code based classes; the API's specific error code is preserved in
 
 from __future__ import annotations
 
+# However long the server says a planned stop lasts, ask again after this long:
+# it may be back early.
+MAX_MAINTENANCE_PAUSE_SECONDS = 60 * 60
+
 
 class SateAIsError(Exception):
     """Base class for all SateAIs SDK exceptions."""
@@ -74,7 +78,26 @@ class RateLimitError(APIError):
 
 
 class ServerError(APIError):
-    """Generic 5xx error from the server (500 / 502 / 504)."""
+    """Generic 5xx error from the server (500 / 502 / 503 / 504)."""
+
+
+class MaintenanceError(ServerError):
+    """The API is stopped for planned maintenance (HTTP 503 with code ``MAINTENANCE``).
+
+    ``retry_after`` is the server's ``Retry-After`` in seconds, or None when it
+    was absent or unreadable.
+    """
+
+    def __init__(
+        self, status_code: int, code: str | None, message: str, retry_after: int | None = None
+    ) -> None:
+        super().__init__(status_code, code, message)
+        self.retry_after = retry_after
+
+    @property
+    def pause(self) -> int:
+        """Seconds to leave the API alone before asking again; 0 when it gave no time."""
+        return min(self.retry_after or 0, MAX_MAINTENANCE_PAUSE_SECONDS)
 
 
 class JobFailedError(SateAIsError):
@@ -114,6 +137,7 @@ __all__ = [
     "PayloadTooLargeError",
     "RateLimitError",
     "ServerError",
+    "MaintenanceError",
     "JobFailedError",
     "JobTimeoutError",
     "CredentialsNotFoundError",

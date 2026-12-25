@@ -12,11 +12,12 @@ import contextlib
 import os
 from pathlib import Path
 
-from . import settings
+from . import settings, wording
 from .api import (
     APIError,
     AuthenticationError,
     Client,
+    MaintenanceError,
     NotFoundError,
     PermissionDeniedError,
 )
@@ -151,6 +152,8 @@ def test_connection(api_key: str | None = None) -> tuple[bool, str]:
         )
     except NotFoundError:
         return False, "Could not reach the server. Please try again shortly."
+    except MaintenanceError as e:
+        return False, wording.maintenance_label(e.retry_after)
     except APIError:
         return False, "The server is not responding. Please try again in a moment."
     except Exception:  # noqa: BLE001
