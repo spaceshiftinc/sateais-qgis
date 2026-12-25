@@ -19,6 +19,7 @@ pytestmark = pytest.mark.skipif(
 if pyqgis_available:
     from sateais_qgis.core import client_factory, job_tracker
     from sateais_qgis.core.api import errors
+    from sateais_qgis.gui.widgets import jobs_panel
     from sateais_qgis.gui.widgets.analysis_panel import AnalysisPanel
     from sateais_qgis.gui.widgets.jobs_panel import JobsPanel
     from sateais_qgis.workers.preview_task import PreviewWorker
@@ -144,6 +145,10 @@ def test_connection_test(qgis_app, api_down, kind, expected):
     assert client_factory.test_connection("sk_test") == (False, expected)
 
 
-def test_tracking_says_the_jobs_are_kept(jobs, messages):
-    jobs._on_poll_maintenance(300)
+def test_tracking_says_the_jobs_are_kept(jobs, messages, monkeypatch):
+    started = []
+    manager = SimpleNamespace(addTask=started.append)
+    monkeypatch.setattr(jobs_panel, "QgsApplication", SimpleNamespace(taskManager=lambda: manager))
+    jobs._ensure_polling(["j"])
+    started[0].maintenance.emit(300)
     assert messages == [SENTENCE + " Your jobs are still being tracked."]

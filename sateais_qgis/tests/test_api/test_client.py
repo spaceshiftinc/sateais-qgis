@@ -233,7 +233,17 @@ class TestJobsWaitPace:
         assert sleeps == [5]
 
     @pytest.mark.parametrize(
-        ("retry_after", "expected"), [(300, 300), (10, 30.0), (0, 30.0), (None, 30.0)]
+        ("retry_after", "expected"),
+        # At most an hour, so an API that is back early is noticed
+        [
+            (300, 300),
+            (10, 30.0),
+            (0, 30.0),
+            (None, 30.0),
+            (3600, 3600),
+            (3601, 3600),
+            (86400, 3600),
+        ],
     )
     def test_maintenance_waits_the_longer_of_the_two(self, client, sleeps, retry_after, expected):
         c, fake = client
@@ -266,7 +276,20 @@ class TestJobsWaitPace:
         fake.status_queue.extend([self._maintenance(3600)] * 5)
         with pytest.raises(JobTimeoutError):
             c.jobs.wait("x", timeout=100)
-        assert sum(sleeps) <= 100 + 30
+        assert sleeps == [100]
+
+    def test_no_pause_is_longer_than_what_is_left_of_the_timeout(self, client, sleeps):
+        c, fake = client
+        fake.status_queue.extend([Job(job_id="x", status=JobStatus.PENDING)] * 5)
+        with pytest.raises(JobTimeoutError):
+            c.jobs.wait("x", timeout=40)
+        assert sleeps == [30, 10]
+
+    def test_the_job_is_asked_once_more_when_the_timeout_is_up(self, client, sleeps):
+        c, fake = client
+        fake.status_queue.append(Job(job_id="x", status=JobStatus.PENDING))
+        assert c.jobs.wait("x", timeout=2)["type"] == "FeatureCollection"
+        assert sleeps == [2]
 
     def test_any_other_server_error_still_stops_the_wait(self, client, sleeps):
         c, fake = client

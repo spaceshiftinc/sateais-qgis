@@ -245,6 +245,10 @@ class TestMaintenanceLabel:
             (3541, "SateAIs is under maintenance. Please try again in about 1 hour."),
             (5400, "SateAIs is under maintenance. Please try again in about 1 hour 30 minutes."),
             (7260, "SateAIs is under maintenance. Please try again in about 2 hours 1 minute."),
+            (86400, "SateAIs is under maintenance. Please try again in about 24 hours."),
+            # Longer than any planned stop, so it says nothing about when to come back
+            (86401, "SateAIs is under maintenance. Please try again later."),
+            (999_999_999, "SateAIs is under maintenance. Please try again later."),
         ],
     )
     def test_says_when_to_come_back(self, retry_after, expected):
